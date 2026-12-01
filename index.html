@@ -239,6 +239,13 @@ a:focus-visible, button:focus-visible { outline: 2px solid var(--gilt); outline-
 .mseg b { font-weight: 400; padding: 2px 8px; background: var(--p-soft); border: 1px solid var(--p-rule); border-radius: 4px; }
 .mend { font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Helvetica, Arial, sans-serif; padding: 8px 0 80px; margin: 0; }
 .mend a { color: var(--p-fg); }
+.mbody code { font-family: "IBM Plex Mono", ui-monospace, Menlo, monospace; font-size: 0.85em; background: var(--p-soft); padding: 1px 5px; border-radius: 3px; }
+.mbody pre { background: var(--p-soft); border: 1px solid var(--p-rule); border-radius: 6px; padding: 12px 16px; overflow-x: auto; margin: 0 0 1.5em; line-height: 1.45; }
+.mbody pre code { background: none; padding: 0; font-size: 0.8em; }
+.mtable { width: 100%; border-collapse: collapse; margin: 0 0 1.8em; font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Helvetica, Arial, sans-serif; font-size: 0.95rem; }
+.mtable th, .mtable td { text-align: right; padding: 8px 10px; border-bottom: 1px solid var(--p-rule); }
+.mtable th:first-child, .mtable td:first-child { text-align: left; }
+.mtable th { color: var(--p-muted); font-weight: 600; }
 
 /* ---------- lobby / visitor information ---------- */
 .lobby .inner { padding-block: 56px 64px; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 40px; }
@@ -545,7 +552,7 @@ a:focus-visible, button:focus-visible { outline: 2px solid var(--gilt); outline-
       <!-- Posts go in this list, newest first:
         <li class="post"><span class="when">Nov 2026</span><div><h3><a href="URL">Title</a></h3><p>One-line summary.</p></div></li>
       -->
-      <ul class="posts" id="posts"><li class="post"><span class="when">30 Oct 2026</span><div><h3><a href="#mcp-server">Putting an MCP server in front of a system you can't afford to break</a></h3><p>Three ways to give an internal AI agent access to a core registry, why the boring option won, and the math behind a hard load ceiling.</p></div></li><li class="post"><span class="when">29 Oct 2026</span><div><h3><a href="#cloudflare-qa">What the Cloudflare Q&amp;A made me think about</a></h3><p>Fewer tokens or cheaper tokens, tokenizers for CTC, BPE vs Unigram, and RL with GRPO: five research directions for BuzzASR 2.0.</p></div></li></ul>
+      <ul class="posts" id="posts"><li class="post"><span class="when">30 Nov 2026</span><div><h3><a href="#whisper-pitfalls">I quantized 102 fine-tuned Whisper models. The quantization was the easy part.</a></h3><p>Config flags, shifted special tokens, ghost token ids, and the missing space that glues words together in long audio.</p></div></li><li class="post"><span class="when">30 Oct 2026</span><div><h3><a href="#mcp-server">Putting an MCP server in front of a system you can't afford to break</a></h3><p>Three ways to give an internal AI agent access to a core registry, why the boring option won, and the math behind a hard load ceiling.</p></div></li><li class="post"><span class="when">29 Oct 2026</span><div><h3><a href="#cloudflare-qa">What the Cloudflare Q&amp;A made me think about</a></h3><p>Fewer tokens or cheaper tokens, tokenizers for CTC, BPE vs Unigram, and RL with GRPO: five research directions for BuzzASR 2.0.</p></div></li></ul>
       <div class="lectern" id="posts-empty">
         <p class="lectern-title">Nothing on the lectern yet</p>
         <p>The first essays are being written. Check back soon, or say hi below and I'll send them your way.</p>
@@ -576,6 +583,78 @@ a:focus-visible, button:focus-visible { outline: 2px solid var(--gilt); outline-
 
 </div>
 
+<article class="post-view" id="whisper-pitfalls" hidden aria-labelledby="post3-title">
+  <div class="mbar"><div class="mcol"><a href="#reading-room" class="mhome">← Shivam Singh</a></div></div>
+  <div class="mcol">
+    <h1 class="mtitle" id="post3-title">I quantized 102 fine-tuned Whisper models. The quantization was the easy part.</h1>
+    <p class="msub">Five things that broke when BuzzASR left PyTorch, and one that probably affects your fine-tune too.</p>
+    <p class="mmeta">Shivam Singh · 8 min read · Nov 30, 2026</p>
+
+    <div class="mbody">
+      <p>BuzzASR is 102 Whisper large-v3 models, one per language. 47 of them have their own tokenizer instead of Whisper's. After release, the most common request was some version of "can I run this on my phone?" So I converted all 102 to whisper.cpp (GGML) and faster-whisper (CTranslate2) and checked every one against the original.</p>
+      <p>I expected quantization to be the risky step. It wasn't. Everything around it broke instead: config files, token ids, and a training detail that I suspect is sitting in a lot of Whisper fine-tunes on Hugging Face. That last one comes first, because it's the one that might apply to you.</p>
+
+      <h2>1. No leading space, so long audio glues words together</h2>
+      <p>A Hungarian user was running our model on their phone, through the Scrib and Transcribe apps, which are both built on transcribe.cpp. They sent me a one-minute recording. Every 30 seconds or so, two words got stuck together:</p>
+      <pre><code>... ez a helyzetTengerünk ...</code></pre>
+      <p>That should be <i>helyzet tengerünk</i>. Short clips were fine. It only happened on long audio, and always at the same kind of spot.</p>
+      <p>Whisper reads audio in 30-second windows. In OpenAI's training data every transcript starts with a space-prefixed token, so each window's text starts with a space, and you can just glue the windows together. The usual Hugging Face fine-tuning recipe builds labels like this:</p>
+      <pre><code>batch["labels"] = tokenizer(batch["sentence"]).input_ids</code></pre>
+      <p>No leading space. So the model learns to start every transcript without one, and in long audio every new window starts without one too:</p>
+      <figure class="mfig">
+        <div class="mseg">
+          <div><span>window 1</span><b>…</b><b>·ez</b><b>·a</b><b>·helyzet</b></div>
+          <div><span>window 2</span><b>Tenger</b><b>ünk</b><b>…</b></div>
+          <div><span>joined</span><b>·helyzetTengerünk</b></div>
+        </div>
+        <figcaption>Simplified tokens (· marks a leading space). The second window starts without a space, so the join loses the word boundary.</figcaption>
+      </figure>
+      <p>There's a setting that hides this: conditioning on the previous text. With it on, the model sees the last window's words, so its first token is a mid-sentence continuation, and those do come with a space. But it's off by default in both transformers and transcribe.cpp. I reproduced the exact same merges in both, and turning conditioning on (<code>--condition-on-prev-tokens</code> in transcribe.cpp) fixed every one.</p>
+      <p>To check your own model, transcribe something longer than a minute with <code>condition_on_prev_tokens=False</code> and then <code>True</code>, and diff the two. If the first one has glued words and the second doesn't, you have this problem. The fix at training time is one character: <code>tokenizer(" " + text)</code>. That's going into the next version of BuzzASR.</p>
+
+      <h2>2. One flag that silently drops the language</h2>
+      <p>Our Japanese model returned empty transcripts. It just kept producing <code>&lt;|startoftranscript|&gt;</code> until it ran out of tokens.</p>
+      <p>The culprit was one line in <code>generation_config.json</code>: <code>"_from_model_config": true</code>. That flag tells transformers the file was generated automatically, so it rebuilds it and throws away the language and task tables. Decoding then starts with no language token, and the model has nothing to go on. If you ask for a language explicitly, you get the unhelpful error "The generation config is outdated". All 47 of our custom-tokenizer models had it. The fix is to delete the flag and keep the tables.</p>
+
+      <h2>3. Moving the special tokens breaks every engine</h2>
+      <p>Stock whisper.cpp gave garbage on our custom-tokenizer models, or refused to load them. CTranslate2 decided they were English-only.</p>
+      <p>The special tokens (start, end, the 100 language tokens, timestamps) still sit at the end of the vocabulary, in Whisper's layout. But a new tokenizer changes the vocabulary size: 53,474 for most of ours, and smaller than Whisper's 51,866 for a few (Māori, Mongolian, Sepedi). whisper.cpp hardcodes where those tokens are. CTranslate2 decides whether a model is multilingual by looking at the vocabulary.</p>
+      <p>The fix for whisper.cpp is a small patch that shifts the special ids by <code>n_vocab − 51866</code>. My first version assumed every custom vocabulary would be bigger than Whisper's. Three languages broke and showed me otherwise. For CTranslate2 it's a few edits to <code>config.json</code> after converting. And ship a <code>tokenizer.json</code>: the automatic conversion gets the special ids wrong.</p>
+
+      <h2>4. The model remembers tokens it was never trained on</h2>
+      <p>This is my favourite. Japanese output sometimes had broken characters:</p>
+      <pre><code>ス�イン語     (should be スペイン語)</code></pre>
+      <p>In our custom vocabularies, ids 0–1608 are placeholders that never show up in the training text. But the model started from Whisper's weights, and in Whisper those ids are real tokens. Id 1047, for example, is the first half of ペ. Fine-tuning never taught the model to stop using them, so now and then it falls back on an old habit. Our tokenizer reads that id as a placeholder, and the character disappears.</p>
+      <p>The fix is to block those ids during generation. Japanese error rates (CER, 20 test clips):</p>
+      <table class="mtable">
+        <thead><tr><th></th><th>before</th><th>blocked</th></tr></thead>
+        <tbody>
+          <tr><td>CTranslate2 int8</td><td>21.82</td><td>10.67</td></tr>
+          <tr><td>whisper.cpp q5_0</td><td>13.29</td><td>10.96</td></tr>
+          <tr><td>transformers</td><td>11.35</td><td>11.15</td></tr>
+        </tbody>
+      </table>
+      <p>8 of our 47 custom-tokenizer languages did this at least once. Japanese was by far the worst. Luckily it barely touches the numbers in the paper.</p>
+
+      <h2>5. And the quantization itself?</h2>
+      <p>Close to free. Across all 102 languages, 20 test clips each:</p>
+      <table class="mtable">
+        <thead><tr><th></th><th>size</th><th>mean CER</th></tr></thead>
+        <tbody>
+          <tr><td>original (fp16)</td><td>3.1 GB</td><td>8.24</td></tr>
+          <tr><td>whisper.cpp q8_0</td><td>1.66 GB</td><td>7.96</td></tr>
+          <tr><td>whisper.cpp q5_0</td><td>1.08 GB</td><td>8.51</td></tr>
+        </tbody>
+      </table>
+      <p>q8_0 coming out slightly ahead is just noise on 20 clips. When a language did get worse, it was almost always one clip stuck in a repetition loop, or whisper.cpp cutting a segment at 224 tokens with timestamps off. Neither is caused by quantization. Keep timestamps and temperature fallback on.</p>
+
+      <hr>
+      <p>If you've fine-tuned Whisper, here's my checklist: labels start with a space; no <code>_from_model_config</code>; suppress tokens that match <i>your</i> vocabulary; ship a <code>tokenizer.json</code>; test on audio longer than a minute; and try at least one non-Python engine before announcing that it runs on phones.</p>
+      <p>Thanks to the Hungarian user whose recording found #1, and to everyone in that thread. The models are on <a href="https://huggingface.co/BuzzASR">Hugging Face</a>, and the quantized versions are coming soon.</p>
+    </div>
+    <p class="mend"><a href="#reading-room">← Back to the site</a></p>
+  </div>
+</article>
 <article class="post-view" id="cloudflare-qa" hidden aria-labelledby="post-title">
   <div class="mbar"><div class="mcol"><a href="#reading-room" class="mhome">← Shivam Singh</a></div></div>
   <div class="mcol">
