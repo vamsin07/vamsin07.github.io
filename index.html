@@ -609,20 +609,29 @@ a:focus-visible, button:focus-visible { outline: 2px solid var(--gilt); outline-
         </div>
         <figcaption>Simplified tokens (· marks a leading space). The second window starts without a space, so the join loses the word boundary.</figcaption>
       </figure>
-      <p>There's a setting that hides this: conditioning on the previous text. With it on, the model sees the last window's words, so its first token is a mid-sentence continuation, and those do come with a space. But it's off by default in both transformers and transcribe.cpp. I reproduced the exact same merges in both, and turning conditioning on (<code>--condition-on-prev-tokens</code> in transcribe.cpp) fixed every one.</p>
-      <p>To check your own model, transcribe something longer than a minute with <code>condition_on_prev_tokens=False</code> and then <code>True</code>, and diff the two. If the first one has glued words and the second doesn't, you have this problem. The fix at training time is one character: <code>tokenizer(" " + text)</code>. That's going into the next version of BuzzASR.</p>
-      <p>Was this just us? I ran the same test on three popular community fine-tunes for Hungarian, plus stock Whisper large-v3 as a control. Stock Whisper starts a 30-second window with a space-prefixed token. All three fine-tunes start without one, exactly like ours. Those models also add punctuation, so it shows up a bit more quietly, as a missing space after a period ("földet.Nincs"), but it's the same bug:</p>
+      <p>There's a setting that hides this: conditioning on the previous text. With it on, the model sees the last window's words, so its first token is a mid-sentence continuation, and those do come with a space. It's off by default in both transformers and transcribe.cpp. On the one-minute recording, turning it on (<code>--condition-on-prev-tokens</code> in transcribe.cpp) put every space back. But don't use it as a workaround. On longer, two-minute recordings, conditioning made the fine-tuned models start repeating themselves, and CER went from 5.3% to 26.8%. It hides one bug by causing a worse one.</p>
+      <p>To check your own model, transcribe something longer than a minute and look at where the 30-second windows meet. The fix is at training time, and it's one character: <code>tokenizer(" " + text)</code>. To make sure it actually works, I trained two Hungarian models that are identical in every way (same data, seed and settings) except for that one character:</p>
       <table class="mtable">
-        <thead><tr><th></th><th>space at start?</th><th>conditioning off</th><th>conditioning on</th><th>chunked pipeline</th></tr></thead>
+        <thead><tr><th></th><th>labels as usual</th><th>with leading space</th></tr></thead>
         <tbody>
-          <tr><td>stock large-v3</td><td>yes</td><td>clean</td><td>clean</td><td>clean</td></tr>
-          <tr><td>BuzzASR</td><td>no</td><td>1 glued</td><td>clean</td><td>clean</td></tr>
-          <tr><td>community fine-tune A</td><td>no</td><td>1 glued</td><td>1 glued</td><td>clean</td></tr>
-          <tr><td>community fine-tune B</td><td>no</td><td>2 glued</td><td>1 glued</td><td>clean</td></tr>
-          <tr><td>community fine-tune C</td><td>no</td><td>3 glued</td><td>2 glued</td><td>1 glued</td></tr>
+          <tr><td>window starts with a space</td><td>0%</td><td>100%</td></tr>
+          <tr><td>glued words, 8 two-minute recordings</td><td>51</td><td>19</td></tr>
+          <tr><td>CER, short test clips</td><td>3.48%</td><td>3.37%</td></tr>
         </tbody>
       </table>
-      <p>It's one minute of audio in one language, so treat it as a smoke test, not a survey. But it does show the problem comes from the recipe, not from BuzzASR. Conditioning on previous text helps but doesn't catch every case, and the transformers chunked pipeline mostly avoids it. The real fix is the extra space in the labels.</p>
+      <p>Glued words dropped by almost two thirds, and accuracy on normal clips didn't change. I'm still checking what the remaining 19 are; some of them may be Hungarian compound words that the reference transcript writes as two words.</p>
+      <p>Was this just us? I tested nine popular community fine-tunes in five languages, with stock Whisper large-v3 as a control in each. Stock Whisper starts every 30-second window with a space. All nine fine-tunes start without one, exactly like ours. Most of them also add punctuation, so the bug shows up a bit more quietly, as a missing space after a period ("földet.Nincs"), but it's the same bug:</p>
+      <table class="mtable">
+        <thead><tr><th></th><th>stock Whisper</th><th>fine-tunes starting without a space</th><th>glued words per fine-tune</th></tr></thead>
+        <tbody>
+          <tr><td>Hungarian</td><td>0 glued</td><td>3 of 3</td><td>1, 2, 3</td></tr>
+          <tr><td>German</td><td>0 glued</td><td>2 of 2</td><td>1, 6</td></tr>
+          <tr><td>French</td><td>0 glued</td><td>1 of 1</td><td>5</td></tr>
+          <tr><td>Turkish</td><td>0 glued</td><td>2 of 2</td><td>5, 6</td></tr>
+          <tr><td>Hindi</td><td>0 glued</td><td>1 of 1</td><td>2</td></tr>
+        </tbody>
+      </table>
+      <p>That's about two minutes of FLEURS audio per language (for Hungarian, the single one-minute recording), so it's a small sample. But nine out of nine points at the recipe, not at BuzzASR. The transformers chunked pipeline mostly avoids the problem, because it joins overlapping chunks instead of separate windows. The real fix is the extra space in the labels.</p>
 
       <h2>2. One flag that silently drops the language</h2>
       <p>Our Japanese model returned empty transcripts. It just kept producing <code>&lt;|startoftranscript|&gt;</code> until it ran out of tokens.</p>
@@ -661,7 +670,7 @@ a:focus-visible, button:focus-visible { outline: 2px solid var(--gilt); outline-
       <p>q8_0 coming out slightly ahead is just noise on 20 clips. When a language did get worse, it was almost always one clip stuck in a repetition loop, or whisper.cpp cutting a segment at 224 tokens with timestamps off. Neither is caused by quantization. Keep timestamps and temperature fallback on.</p>
 
       <hr>
-      <p>If you've fine-tuned Whisper, here's my checklist: labels start with a space; no <code>_from_model_config</code>; suppress tokens that match <i>your</i> vocabulary; ship a <code>tokenizer.json</code>; test on audio longer than a minute; and try at least one non-Python engine before announcing that it runs on phones.</p>
+      <p>If you've fine-tuned Whisper, here's my checklist: labels start with a space; no <code>_from_model_config</code>; suppress tokens that match <i>your</i> vocabulary; ship a <code>tokenizer.json</code>; test on audio longer than a minute, and don't rely on previous-text conditioning to hide problems; and try at least one non-Python engine before announcing that it runs on phones.</p>
       <p>Thanks to the Hungarian user whose recording found #1, and to everyone in that thread. The models are on <a href="https://huggingface.co/BuzzASR">Hugging Face</a>, and the quantized versions are coming soon.</p>
     </div>
     <p class="mend"><a href="#reading-room">← Back to the site</a></p>
