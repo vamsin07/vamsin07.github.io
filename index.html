@@ -216,6 +216,8 @@ a:focus-visible, button:focus-visible { outline: 2px solid var(--gilt); outline-
 .mbody p { margin: 0 0 1.5em; }
 .mbody h2 { font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Helvetica, Arial, sans-serif; font-weight: 700; font-size: 1.5rem; line-height: 1.25; letter-spacing: -0.01em; margin: 2.2em 0 0.6em; }
 .mbody a { color: inherit; }
+.mbody ul { margin: 0 0 1.5em; padding-left: 1.3em; list-style: disc; }
+.mbody ul li { margin: 0 0 0.5em; }
 .mbody hr { border: 0; text-align: center; margin: 2.4em 0; }
 .mbody hr::after { content: "· · ·"; color: var(--p-muted); letter-spacing: 0.6em; font-size: 1.2rem; }
 .meq { margin: 0.4em 0 1.6em; overflow-x: auto; text-align: center; }
@@ -552,7 +554,7 @@ a:focus-visible, button:focus-visible { outline: 2px solid var(--gilt); outline-
       <!-- Posts go in this list, newest first:
         <li class="post"><span class="when">Nov 2026</span><div><h3><a href="URL">Title</a></h3><p>One-line summary.</p></div></li>
       -->
-      <ul class="posts" id="posts"><li class="post"><span class="when">30 Nov 2026</span><div><h3><a href="#whisper-pitfalls">I quantized 102 fine-tuned Whisper models. The quantization was the easy part.</a></h3><p>Config flags, shifted special tokens, ghost token ids, and the missing space that glues words together in long audio.</p></div></li><li class="post"><span class="when">30 Oct 2026</span><div><h3><a href="#mcp-server">Putting an MCP server in front of a system you can't afford to break</a></h3><p>Three ways to give an internal AI agent access to a core registry, why the boring option won, and the math behind a hard load ceiling.</p></div></li><li class="post"><span class="when">29 Oct 2026</span><div><h3><a href="#cloudflare-qa">What the Cloudflare Q&amp;A made me think about</a></h3><p>Fewer tokens or cheaper tokens, tokenizers for CTC, BPE vs Unigram, and RL with GRPO: five research directions for BuzzASR 2.0.</p></div></li></ul>
+      <ul class="posts" id="posts"><li class="post"><span class="when">7 Dec 2026</span><div><h3><a href="#start-token">Does your fine-tuned Whisper start the way it was trained?</a></h3><p>How a training batch can end up with two start tokens, a ten-second check for your own model, and what I still don't understand about it.</p></div></li><li class="post"><span class="when">30 Nov 2026</span><div><h3><a href="#whisper-pitfalls">I quantized 102 fine-tuned Whisper models. The quantization was the easy part.</a></h3><p>Config flags, shifted special tokens, ghost token ids, and the missing space that glues words together in long audio.</p></div></li><li class="post"><span class="when">30 Oct 2026</span><div><h3><a href="#mcp-server">Putting an MCP server in front of a system you can't afford to break</a></h3><p>Three ways to give an internal AI agent access to a core registry, why the boring option won, and the math behind a hard load ceiling.</p></div></li><li class="post"><span class="when">29 Oct 2026</span><div><h3><a href="#cloudflare-qa">What the Cloudflare Q&amp;A made me think about</a></h3><p>Fewer tokens or cheaper tokens, tokenizers for CTC, BPE vs Unigram, and RL with GRPO: five research directions for BuzzASR 2.0.</p></div></li></ul>
       <div class="lectern" id="posts-empty">
         <p class="lectern-title">Nothing on the lectern yet</p>
         <p>The first essays are being written. Check back soon, or say hi below and I'll send them your way.</p>
@@ -583,6 +585,47 @@ a:focus-visible, button:focus-visible { outline: 2px solid var(--gilt); outline-
 
 </div>
 
+<article class="post-view" id="start-token" hidden aria-labelledby="post4-title">
+  <div class="mbar"><div class="mcol"><a href="#reading-room" class="mhome">← Shivam Singh</a></div></div>
+  <div class="mcol">
+    <h1 class="mtitle" id="post4-title">Does your fine-tuned Whisper start the way it was trained?</h1>
+    <p class="msub">A training batch can quietly end up with two start tokens. Here is how it happens and how to check.</p>
+    <p class="mmeta">Shivam Singh · 4 min read · Dec 7, 2026</p>
+
+    <div class="mbody">
+      <p>This is a short note on something I ran into this week while studying why fine-tuned Whisper models sometimes get stuck repeating a word. It is work in progress. The mechanism below is easy to verify. What it does to accuracy is not settled yet, and I say so where it applies.</p>
+
+      <h2>What the decoder expects</h2>
+      <p>Whisper's decoder is given a short prompt before it writes anything. For Italian transcription without timestamps it is four tokens:</p>
+      <pre><code>&lt;|startoftranscript|&gt; &lt;|it|&gt; &lt;|transcribe|&gt; &lt;|notimestamps|&gt;</code></pre>
+      <p>Every decoding library builds this prompt for you. The model then continues from it.</p>
+
+      <h2>How a second start token gets in</h2>
+      <p>When you fine-tune with Hugging Face transformers, the usual way is to tokenize the transcript and pass it as <code>labels</code>. The Whisper tokenizer adds the prompt for you, so the labels already begin with the start token:</p>
+      <pre><code>tok(" ciao").input_ids
+[50258, 50274, 50360, 50364, 42860, 50257]
+ &lt;|sot|&gt; &lt;|it|&gt; &lt;|transcribe|&gt; &lt;|notimestamps|&gt; ciao &lt;|endoftext|&gt;</code></pre>
+      <p>When the model gets <code>labels</code> and no decoder inputs, it builds the decoder inputs itself. It shifts the labels one step to the right and puts the start token in front:</p>
+      <pre><code>shift_tokens_right(labels, pad, 50258)
+[50258, 50258, 50274, 50360, 50364, 42860]</code></pre>
+      <p>Now there are two start tokens. The model is trained to see start, start, language, task, and at decoding time every library gives it start, language, task. That is a small mismatch between training and use, right at the first step.</p>
+      <p>The standard fix is one line in the data collator: if every label row begins with the start token, cut it off, because the model will add it back. There is a trap in that line too. If it compares against <code>tokenizer.bos_token_id</code>, it never fires, because for Whisper's tokenizer that id is 50257, which is <code>&lt;|endoftext|&gt;</code>. The start token is 50258. The comparison has to use the model's <code>decoder_start_token_id</code>.</p>
+
+      <h2>A ten-second check</h2>
+      <p>You don't need the training code to find out which way a model was trained. Give the decoder a single start token and nothing else, and look at what it writes next.</p>
+      <ul>
+        <li>If the next token is the language token, the model learned the normal four-token prompt.</li>
+        <li>If the next token is a second start token, it learned the doubled one.</li>
+      </ul>
+      <p>The other check is to print one batch of decoder inputs from your training loop and count the start tokens.</p>
+
+      <h2>Does it matter?</h2>
+      <p>I don't have a clean answer yet. On the fine-tuned models I have tested so far, decoding with the prompt the model was trained on made a large difference for some, almost none for others, and made a few slightly worse. Most of the difference, where there was one, came from clips that fall into a repetition loop with one prompt and not with the other. I don't yet know what separates those groups.</p>
+      <p>So my advice for now is narrow: check which prompt your model learned, and when you compare decoding settings or engines, make sure they all start the same way. I will update this note when I understand the rest.</p>
+    </div>
+    <p class="mend"><a href="#reading-room">← Back to the site</a></p>
+  </div>
+</article>
 <article class="post-view" id="whisper-pitfalls" hidden aria-labelledby="post3-title">
   <div class="mbar"><div class="mcol"><a href="#reading-room" class="mhome">← Shivam Singh</a></div></div>
   <div class="mcol">
